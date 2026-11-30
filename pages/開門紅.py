@@ -5,7 +5,7 @@
 資料來源（全部放在 repo 根目錄，也可以在頁面側邊欄直接上傳測試）：
   kaimen_rules.xlsx     黃金首二日獎金試算（處經理提供的獎金級距表，直接讀表）
   kaimen_forecast.xlsx  預報表：姓名、預報FYC、去年同期FYC、揪團成功
-  kaimen_products.xlsx  公司商品加碼表：商品代碼、商品名稱、加碼方式、數值
+  kaimen_products.xlsx  公司商品加碼表：商品代碼、繳費年期、門檻保費、12工／116/1工加碼%
   history_policies.csv  每日受理明細（auto_rename.py 產生，與戰情室共用）
   history_people.csv    人員名冊（取最新一天的姓名／分隊／職級）
 """
@@ -215,23 +215,43 @@ def parse_forecast(src) -> pd.DataFrame:
     return pd.DataFrame(columns=cols)
 
 
+def norm_period(s) -> str:
+    s = str(s).strip().upper().replace("Ｐ", "P")
+    if s in ("", "0", "1", "1P", "躉", "躉繳", "NAN"):
+        return "躉"
+    return s if s.endswith("P") else s + "P"
+
+
+def split_code(code: str):
+    """6PFJ → ('PFJ','6P')；PFK → ('PFK','躉')；2FPE → ('FPE','2P')。"""
+    m = re.match(r"^(\d{0,2})(\D.*)$", str(code).strip().upper())
+    if not m:
+        return str(code).strip().upper(), "躉"
+    return m.group(2), norm_period(m.group(1))
+
+
 def parse_products(src) -> pd.DataFrame:
-    cols = ["代碼", "名稱", "方式", "數值"]
+    """商品加碼表：商品代碼、繳費年期、門檻保費(以上)、12工加碼%、116/1工加碼%。"""
+    cols = ["代碼", "說明", "年期", "門檻", "率12", "率1"]
     for _, raw in read_any(src).items():
-        df = with_header(raw, ["商品代碼", "險種代碼", "代碼"])
+        df = with_header(raw, ["商品代碼"])
         if df.empty:
             continue
-        c = pick_col(df, "商品代碼", "險種代碼", "代碼")
-        v = pick_col(df, "數值", "加碼", "獎勵")
-        if c is None or v is None:
+        c = pick_col(df, "商品代碼")
+        p = pick_col(df, "年期")
+        t = pick_col(df, "門檻")
+        r12 = pick_col(df, "12工")
+        r1 = pick_col(df, "1工", exclude=("12工",))
+        if None in (c, p, t, r1):
             continue
-        nm = pick_col(df, "名稱")
-        md = pick_col(df, "方式")
+        pct = lambda x: (to_num(str(x).replace("%", "")) / 100) if str(x).strip() not in ("", "nan", "None") else 0.0
         out = pd.DataFrame({
             "代碼": df[c].astype(str).str.strip().str.upper(),
-            "名稱": df[nm].astype(str) if nm else "",
-            "方式": df[md].astype(str).str.strip() if md else "比例",
-            "數值": df[v].map(to_num),
+            "說明": df[pick_col(df, "說明", "名稱")].astype(str) if pick_col(df, "說明", "名稱") else "",
+            "年期": df[p].map(norm_period),
+            "門檻": df[t].map(to_num),
+            "率12": df[r12].map(pct) if r12 else 0.0,
+            "率1": df[r1].map(pct),
         })
         return out[out["代碼"].ne("") & out["代碼"].ne("NAN")]
     return pd.DataFrame(columns=cols)
@@ -251,11 +271,13 @@ def parse_policies(src) -> pd.DataFrame:
         d = pick_col(df, "date", "日期", "受理日")
         c = pick_col(df, "code", "險種", "商品代碼")
         u = pick_col(df, "unit", "單位")
+        pr = pick_col(df, "實收保費", "prem", "保費", exclude=("年化",))
         out = pd.DataFrame({
             "date": pd.to_datetime(df[d], errors="coerce") if d else pd.NaT,
             "name": df[n].map(norm),
             "code": df[c].astype(str).str.strip().str.upper() if c else "",
             "fyc": df[f].map(to_num),
+            "prem": df[pr].map(to_num) if pr else 0.0,
         })
         if u:
             out = out[df[u].astype(str).str.contains(MY_UNIT, na=False).values | df[u].isna().values]
@@ -301,15 +323,33 @@ def tier_bonus(v: float, group_ok: bool, broke: bool, rules: dict):
                       "通訊處加碼": unit_add, "突破加碼": brk if broke else 0}
 
 
-def product_bonus(pol: pd.DataFrame, products: pd.DataFrame) -> float:
+W1_START = DEFAULT_END  # 由側邊欄覆寫：116/1工 開始日
+
+
+def product_lines(pol: pd.DataFrame, products: pd.DataFrame) -> pd.DataFrame:
+    """逐件比對商品加碼表，回傳符合加碼的保單明細。"""
     if pol.empty or products.empty:
-        return 0.0
-    m = pol.merge(products, left_on="code", right_on="代碼", how="inner")
-    if m.empty:
-        return 0.0
-    pct = m["方式"].str.contains("比例|%|％", na=True)
-    return float((m.loc[pct, "fyc"] * m.loc[pct, "數值"].map(lambda x: x / 100 if x > 1 else x)).sum()
-                 + m.loc[~pct, "數值"].sum())
+        return pd.DataFrame()
+    out = []
+    for _, r in pol.iterrows():
+        prod, per = split_code(r["code"])
+        cand = products[(products["代碼"] == prod) & (products["年期"] == per) & (products["門檻"] <= r["prem"])]
+        if cand.empty:
+            continue
+        best = cand.sort_values("門檻").iloc[-1]
+        d = r["date"].date() if pd.notna(r["date"]) else W1_START
+        in_w1 = d >= W1_START
+        rate = best["率1"] if in_w1 else best["率12"]
+        if rate <= 0:
+            continue
+        out.append({"受理日": r["date"], "險種": r["code"], "實收保費": r["prem"], "工作月": "116/1工" if in_w1 else "12工",
+                    "加碼%": rate, "商品加碼": round(r["prem"] * rate)})
+    return pd.DataFrame(out)
+
+
+def product_bonus(pol: pd.DataFrame, products: pd.DataFrame) -> float:
+    lines = product_lines(pol, products)
+    return float(lines["商品加碼"].sum()) if not lines.empty else 0.0
 
 
 def person_total(v, group_ok, broke, pol, rules, products):
@@ -339,6 +379,7 @@ with st.sidebar:
     st.markdown("### 🔥 開門紅設定")
     start = st.date_input("統計起日", DEFAULT_START)
     end = st.date_input("統計迄日（結算）", DEFAULT_END)
+    W1_START = st.date_input("116/1工 開始日（商品加碼改用1工比例）", date(2026, 12, 29))
     sim = st.checkbox("模擬今天日期（測試用）")
     today = st.date_input("模擬日期", date.today(), disabled=not sim) if sim else date.today()
     st.markdown("---")
@@ -474,6 +515,7 @@ with right:
     p = board[board["姓名"] == who].iloc[0]
     pol = pol_rng[pol_rng["name"] == who] if not pol_rng.empty else pol_rng
     d, L = p["明細"], p["分層"]
+    plines = product_lines(pol, products) if started else pd.DataFrame()
     head = (f'{p["分隊"]}組 · 預報 {wan(p["預報FYC"])} · 已上傳 {wan(p["實績FYC"])}' if started
             else f'{p["分隊"]}組 · 預報 {wan(p["預報FYC"])} · 以下為達成預報時可領')
     brk_note = (f'去年同期 {wan(p["去年同期FYC"])}，' + ("已突破" if p["突破"] else "尚未突破")) \
@@ -482,7 +524,8 @@ with right:
         ("總公司＋營管＋區部", f'總公司 {money(d["總公司"])}、營管 {money(d["營管"])}、區部 {money(d["區部"])}'),
         ("通訊處獎金＋加碼", f'通訊處分攤 {money(d["通訊處"])}、通訊處加碼 {money(d["通訊處加碼"])}'),
         ("突破加碼", brk_note),
-        ("公司商品加碼", f"{len(pol)} 件受理" if not products.empty else "尚未設定商品加碼表"),
+        ("公司商品加碼", (f"{len(plines)} 件符合加碼（共 {len(pol)} 件受理）" if len(pol) else "尚無受理")
+                         if not products.empty else "尚未設定商品加碼表"),
     ]
     ly = "".join(f'<div class="km-ly"><div>{k}<small>{s}</small></div><span>{money(L[k])} 元</span></div>'
                  for k, s in items)
@@ -513,12 +556,30 @@ with right:
             st.markdown(f'<div class="km-card"><h3>分隊預報目標</h3>{tr}</div>', unsafe_allow_html=True)
 
 # ------------------------------------------------------------------ 獎金級距表與明細下載
+if started and not plines.empty:
+    with right:
+        with st.expander(f"🎁 {who} 的商品加碼明細（{len(plines)} 件）"):
+            show = plines.assign(受理日=plines["受理日"].dt.strftime("%m/%d"),
+                                 實收保費=plines["實收保費"].map(money),
+                                 **{"加碼%": plines["加碼%"].map(lambda x: f"{x:.1%}"),
+                                    "商品加碼": plines["商品加碼"].map(money)})
+            st.dataframe(show, hide_index=True, width="stretch")
+
 with st.expander("📋 獎金級距表（依 " + rules_src + "）"):
     tb = pd.DataFrame([{"級距": t[1], "總公司": t[3], "營管": t[4],
                         "區部": round(t[5] * rules["split"]), "通訊處": t[5] - round(t[5] * rules["split"]),
                         "通訊處加碼": t[6], "突破加碼": t[7], "合計(含突破)": sum(t[3:8])} for t in rules["tiers"]])
     st.dataframe(tb, hide_index=True, width="stretch")
     st.caption("合計＝總公司＋營管＋區部獎金＋通訊處獎金＋通訊處加碼＋突破加碼（突破加碼需高於去年同期自己的業績）。")
+
+if not products.empty:
+    with st.expander("🎁 公司商品加碼表（依 kaimen_products.xlsx）"):
+        pv = products.assign(門檻=products["門檻"].map(lambda x: f"{x / 10000:g}萬以上"),
+                             率12=products["率12"].map(lambda x: f"{x:.1%}"),
+                             率1=products["率1"].map(lambda x: f"{x:.1%}"))
+        pv = pv.rename(columns={"代碼": "商品", "門檻": "門檻保費", "率12": "12工", "率1": "116/1工"})
+        st.dataframe(pv, hide_index=True, width="stretch")
+        st.caption("商品加碼＝每件實收保費 × 加碼%；受理日在 116/1工 開始日之前用 12工 比例。")
 
 with st.expander("🧾 全員試算明細（可下載）"):
     out = board[["分隊", "姓名", "職級", "預報FYC", "實績FYC", "去年同期FYC", "揪團成功", "級距", "獎金"]].copy()
