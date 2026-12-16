@@ -400,11 +400,11 @@ def person_total(v, group_ok, broke, pol, rules, products):
     return lab, thr, d, layers, sum(layers.values())
 
 
-def next_step(v, group_ok, broke, pol, rules, products):
-    now = person_total(v, group_ok, broke, pol, rules, products)[4]
+def next_step(v, group_ok, last_year, pol, rules, products):
+    now = person_total(v, group_ok, v > last_year, pol, rules, products)[4]
     for thr in sorted({t[0] for t in rules["tiers"]}):
         if thr > v:
-            gain = person_total(thr, group_ok, broke or False, pol, rules, products)[4] - now
+            gain = person_total(thr, group_ok, thr > last_year, pol, rules, products)[4] - now
             if gain > 0:
                 return thr - v, gain, thr
     return None
@@ -481,7 +481,8 @@ rows = []
 for _, p in people.iterrows():
     pol = pol_rng[pol_rng["name"] == p["姓名"]] if not pol_rng.empty else pol_rng
     v = p["實績FYC"] if started else p["預報FYC"]
-    broke = v > p["去年同期FYC"] if p["去年同期FYC"] > 0 else False
+    # 突破：首二日業績高於去年同期；去年同期沒有業績的人，只要有業績就算突破
+    broke = v > p["去年同期FYC"]
     lab, thr, d, layers, tot = person_total(v, p["揪團成功"], broke, pol, rules, products)
     rows.append(dict(p, 依據FYC=v, 級距=lab, 突破=broke, 明細=d, 分層=layers, 獎金=tot))
 board = pd.DataFrame(rows)
@@ -597,8 +598,10 @@ with right:
     plines = product_lines(pol, products) if started else pd.DataFrame()
     head = (f'{p["分隊"]}組 · 預報 {wan(p["預報FYC"])} · {W_ACT} {wan(p["實績FYC"])}' if started
             else f'{p["分隊"]}組 · 預報 {wan(p["預報FYC"])} · 以下為達成預報時可領')
-    brk_note = (f'去年同期 {wan(p["去年同期FYC"])}，' + ("已突破" if p["突破"] else "尚未突破")) \
-        if p["去年同期FYC"] > 0 else "未填去年同期業績，不計突破加碼"
+    if p["去年同期FYC"] > 0:
+        brk_note = f'去年首二日 {money(p["去年同期FYC"])}，' + ("已突破" if p["突破"] else f'還差 {money(p["去年同期FYC"] - p["依據FYC"])} 才突破')
+    else:
+        brk_note = "去年首二日無業績，有業績即算突破"
     items = [
         ("總公司＋營管＋區部", f'總公司 {money(d["總公司"])}、營管 {money(d["營管"])}、區部 {money(d["區部"])}'),
         ("通訊處獎金＋加碼", f'通訊處分攤 {money(d["通訊處"])}、通訊處加碼 {money(d["通訊處加碼"])}'),
@@ -609,7 +612,7 @@ with right:
     ly = "".join(f'<div class="km-ly"><div>{k}<small>{s}</small></div><span>{money(L[k])} 元</span></div>'
                  for k, s in items)
     tip = ""
-    nx = next_step(p["依據FYC"], p["揪團成功"], p["突破"], pol, rules, products)
+    nx = next_step(p["依據FYC"], p["揪團成功"], p["去年同期FYC"], pol, rules, products)
     if nx:
         tip = f'<div class="km-tip">再衝 <b>{wan(nx[0])}</b> FYC 到 {wan(nx[2])} 級距，可多領 <b style="color:#854F0B">{money(nx[1])} 元</b></div>'
     elif p["依據FYC"] > 0:
