@@ -226,6 +226,8 @@ def parse_forecast(src) -> pd.DataFrame:
 
 def norm_period(s) -> str:
     s = str(s).strip().upper().replace("Ｐ", "P")
+    if s in ("不限", "全部", "ALL", "-"):
+        return "不限"
     if s in ("", "0", "1", "1P", "躉", "躉繳", "NAN"):
         return "躉"
     return s if s.endswith("P") else s + "P"
@@ -263,6 +265,10 @@ def parse_products(src) -> pd.DataFrame:
         })
         # 沒有 12工 欄位時，統計期間內每一件都用 116/1工 比例
         out["率12"] = df[r12].map(pct) if r12 else out["率1"]
+        calc = pick_col(df, "計算")
+        if calc:  # 「否」＝依保額判斷的保障型商品，報表沒有保額，不計算
+            out = out[~df[calc].astype(str).str.strip().isin(["否", "N", "n", "NO"]).values]
+        out["門檻"] = out["門檻"].fillna(0)
         return out[out["代碼"].ne("") & out["代碼"].ne("NAN")]
     return pd.DataFrame(columns=cols)
 
@@ -369,7 +375,7 @@ def product_lines(pol: pd.DataFrame, products: pd.DataFrame) -> pd.DataFrame:
     out = []
     for _, r in pol.iterrows():
         prod, per = split_code(r["code"])
-        cand = products[(products["代碼"] == prod) & (products["年期"] == per) & (products["門檻"] <= r["prem"])]
+        cand = products[(products["代碼"] == prod) & products["年期"].isin([per, "不限"]) & (products["門檻"] <= r["prem"])]
         if cand.empty:
             continue
         best = cand.sort_values("門檻").iloc[-1]
@@ -656,14 +662,14 @@ with st.expander("📋 獎金級距表（依 " + rules_src + "）"):
 
 if not products.empty:
     with st.expander("🎁 公司商品加碼表（依 kaimen_products.xlsx）"):
-        pv = products.assign(門檻=products["門檻"].map(lambda x: f"{x / 10000:g}萬以上"),
+        pv = products.assign(門檻=products["門檻"].map(lambda x: f"{x / 10000:g}萬以上" if x else "無門檻"),
                              率12=products["率12"].map(lambda x: f"{x:.1%}"),
                              率1=products["率1"].map(lambda x: f"{x:.1%}"))
         pv = pv.rename(columns={"代碼": "商品", "門檻": "門檻保費", "率12": "12工", "率1": "116/1工"})
         if (products["率12"] == products["率1"]).all():
             pv = pv.drop(columns=["12工"])
         st.dataframe(pv, hide_index=True, width="stretch")
-        st.caption("商品加碼＝每件實收保費 × 加碼%。" + ("" if (products["率12"] == products["率1"]).all() else "受理日在 116/1工 開始日之前用 12工 比例。"))
+        st.caption("商品加碼＝每件實收保費 × 加碼%。依保額判斷的保障型商品（SDG、LTQ 等）報表沒有保額，暫不計算。" + ("" if (products["率12"] == products["率1"]).all() else "受理日在 116/1工 開始日之前用 12工 比例。"))
 
 with st.expander("🧾 全員試算明細（可下載）"):
     out = board[["分隊", "姓名", "職級", "預報FYC", "實績FYC", "去年同期FYC", "揪團成功", "級距", "獎金"]].copy()
