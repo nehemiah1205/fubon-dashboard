@@ -64,6 +64,10 @@ html, body, [class*="css"] { font-family: 'Noto Sans TC', sans-serif !important;
           padding:6px 2px; border-bottom:1px solid #EEE9DC; font-size:14px; color:#1B2A4A; }
 .km-row small { display:block; color:#8A877C; font-size:11px; }
 .km-bar { position:relative; height:14px; background:#E4E8F0; border-radius:4px; }
+.km-bar.tall { height:18px; margin-top:20px; }
+.km-tg { position:absolute; top:-21px; font-size:12px; color:#1B2A4A; font-weight:700; white-space:nowrap; }
+.km-av { position:absolute; top:0; line-height:18px; font-size:12px; color:#7A5A06; font-weight:700; white-space:nowrap; }
+.km-av.in { color:#fff; padding-right:6px; }
 .km-bar i { position:absolute; left:0; top:0; bottom:0; background:#C9A227; border-radius:4px; }
 .km-bar i.f { background:#8A9BBE; }
 .km-bar em { position:absolute; top:-3px; bottom:-3px; width:2px; background:#1B2A4A; }
@@ -589,8 +593,22 @@ with left:
                 tag = f'<span class="km-tag">差 {wan(t - a)}</span>'
             else:
                 tag = '<span class="km-tag z">未預報</span>'
-            mark = f'<em style="left:{t / mx * 100:.1f}%"></em>' if t else ""
-            html.append(f'<div class="km-row">{nm}<div class="km-bar"><i style="width:{a / mx * 100:.1f}%"></i>{mark}</div>'
+            tp, ap = t / mx * 100, a / mx * 100
+            mark = ""
+            if t:
+                shift = "-100%" if tp > 88 else ("0" if tp < 8 else "-50%")
+                mark = (f'<em style="left:{tp:.1f}%"></em>'
+                        f'<span class="km-tg" style="left:{tp:.1f}%;transform:translateX({shift})">目標 {wan(t)}</span>')
+            if a:
+                if ap > 72:
+                    av = f'<span class="km-av in" style="right:{100 - ap:.1f}%">{wan(a)}</span>'
+                else:
+                    # 數字會碰到目標線時，改放在目標線右邊
+                    pos = tp if (t and ap < tp and tp - ap < 13) else ap
+                    av = f'<span class="km-av" style="left:calc({pos:.1f}% + 6px)">{wan(a)}</span>'
+            else:
+                av = ""
+            html.append(f'<div class="km-row">{nm}<div class="km-bar tall"><i style="width:{ap:.1f}%"></i>{mark}{av}</div>'
                         f'<span>{pct}</span>{tag}</div>')
     title = f"個人進度　<small style='color:#6B6A63;font-weight:400'>金條＝{W_ACT}，深線＝預報目標</small>" if started else "個人預報目標"
     st.markdown(f'<div class="km-card"><h3>{title}</h3>{"".join(html)}</div>', unsafe_allow_html=True)
